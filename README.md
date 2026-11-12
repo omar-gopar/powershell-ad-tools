@@ -29,12 +29,15 @@ Crea usuarios en Active Directory de forma masiva a partir de un archivo Excel.
 
 ---
 
-### `Actualizar-UsuariosAD.ps1`
-Actualiza masivamente cargos, OUs y número de empleado en Active Directory desde un archivo Excel proporcionado por RH.
+### `ADUpdate#Emp.ps1`
+Asigna el número de empleado (`EmployeeNumber`) a los usuarios de AD a partir del Excel de RH y, de paso, sincroniza su cargo y su OU. Pensado para dejar a cada usuario identificado por un número único y eliminar las confusiones por homónimos.
 
 **Características:**
 - Lee columnas: # Empleado, Nombre Completo, Unidad Administrativa, Cargo
-- Busca usuarios por DisplayName con y sin acentos (4 estrategias de búsqueda)
+- Busca primero por `EmployeeNumber` (verificando que el nombre coincida) y después por DisplayName/Name, con y sin acentos
+- Nunca adivina: si un nombre corresponde a varios usuarios (homónimos), la fila se marca como error
+- Nunca sobrescribe un `EmployeeNumber` ya asignado ni asigna un número que ya tiene otra persona
+- Detecta números de empleado repetidos dentro del propio Excel
 - Mueve usuarios entre OUs y actualiza Title y EmployeeNumber
 - Detecta y omite registros sin cambios reales
 - Crea la OU destino automáticamente si no existe
@@ -42,13 +45,15 @@ Actualiza masivamente cargos, OUs y número de empleado en Active Directory desd
 - Exporta resultados en Excel (3 hojas: Actualizados, Sin Cambios, Errores)
 - Log detallado con timestamp por ejecución
 
+**Homónimos:** asigna a mano el `EmployeeNumber` en AD a cada uno; en la siguiente ejecución el script los localiza por número.
+
 **Uso:**
 ```powershell
 # Modo real
-.\Actualizar-UsuariosAD.ps1 -ExcelEntrada ".\rh_cargos.xlsx" -ExcelSalida ".\resultados.xlsx"
+& '.\ADUpdate#Emp.ps1' -ExcelEntrada ".\rh_empleados.xlsx" -ExcelSalida ".\resultados.xlsx"
 
 # Modo simulación
-.\Actualizar-UsuariosAD.ps1 -ExcelEntrada ".\rh_cargos.xlsx" -ExcelSalida ".\resultados.xlsx" -Simular
+& '.\ADUpdate#Emp.ps1' -ExcelEntrada ".\rh_empleados.xlsx" -ExcelSalida ".\resultados.xlsx" -Simular
 ```
 
 ---

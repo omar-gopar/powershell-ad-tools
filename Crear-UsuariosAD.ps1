@@ -93,25 +93,68 @@ function Write-Log {
     Add-Content -Path $Script:LogFile -Value $linea -Encoding UTF8
 }
 
+function Get-RandomIndex {
+    # Entero uniforme en [0, $Max) usando RNG criptográfico, sin sesgo de módulo
+    param([System.Security.Cryptography.RandomNumberGenerator]$Rng, [int]$Max)
+    $buf   = [byte[]]::new(4)
+    $limit = [uint32]::MaxValue - ([uint32]::MaxValue % [uint32]$Max)
+    do {
+        $Rng.GetBytes($buf)
+        $n = [BitConverter]::ToUInt32($buf, 0)
+    } while ($n -ge $limit)
+    return [int]($n % [uint32]$Max)
+}
+
 function New-Password {
-    # Usa RandomNumberGenerator (.NET Cryptography) — más seguro que Get-Random
-    $chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*?+'
-    $rng   = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    $bytes = [byte[]]::new(14)
-    $rng.GetBytes($bytes)
-    # Garantizar al menos 1 de cada categoría reemplazando posiciones fijas
-    $pwd = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
-    $rng.Dispose()
-    return $pwd
+    # Usa RandomNumberGenerator (.NET Cryptography) — más seguro que Get-Random.
+    # Garantiza al menos un carácter de cada categoría para cumplir siempre la
+    # política de complejidad de AD; sin esto ~1.5% de las contraseñas salían
+    # sin dígitos ni símbolos y New-ADUser podía dejar la cuenta a medio crear.
+    param([int]$Longitud = 14)
+
+    $categorias = @(
+        'abcdefghjkmnpqrstuvwxyz'
+        'ABCDEFGHJKLMNPQRSTUVWXYZ'
+        '23456789'
+        '!@#$%&*?+'
+    )
+    $todos = -join $categorias
+
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $out = [System.Collections.Generic.List[char]]::new()
+        foreach ($cat in $categorias) { $out.Add($cat[(Get-RandomIndex $rng $cat.Length)]) }
+        while ($out.Count -lt $Longitud) { $out.Add($todos[(Get-RandomIndex $rng $todos.Length)]) }
+
+        # Fisher-Yates para que los caracteres obligatorios no queden al inicio
+        for ($i = $out.Count - 1; $i -gt 0; $i--) {
+            $j = Get-RandomIndex $rng ($i + 1)
+            $tmp = $out[$i]; $out[$i] = $out[$j]; $out[$j] = $tmp
+        }
+        return -join $out
+    } finally {
+        $rng.Dispose()
+    }
+}
+
+function ConvertTo-FilterValue {
+    # Escapa comillas simples para usar el valor dentro de -Filter "Attr -eq '...'"
+    # (p. ej. "O'Neill" rompía el filtro)
+    param([string]$Valor)
+    return $Valor -replace "'", "''"
 }
 
 function Get-OU {
     param([string]$Nombre, [string]$Base)
 
     # Buscar OU existente por nombre en todo el árbol
-    $ou = Get-ADOrganizationalUnit -Filter "Name -eq '$Nombre'" `
-              -SearchBase $Base -ErrorAction SilentlyContinue |
-          Select-Object -First 1
+    $ous = @(Get-ADOrganizationalUnit -Filter "Name -eq '$(ConvertTo-FilterValue $Nombre)'" `
+                 -SearchBase $Base -ErrorAction SilentlyContinue)
+
+    if ($ous.Count -gt 1) {
+        throw "Hay $($ous.Count) OUs llamadas '$Nombre': $(($ous.DistinguishedName) -join ' ; '). Resuélvelo manualmente."
+    }
+    $ou = $ous | Select-Object -First 1
 
     if ($ou) {
         Write-Log "   🗂️  OU encontrada: $($ou.DistinguishedName)" -L INFO
@@ -422,10 +465,10 @@ foreach ($U in $Usuarios) {
         $name = "$($U.Nombre) $($U.Apellido)".Trim()
 
         # Verificar duplicados (con -Filter, no con excepciones)
-        if (Get-ADUser -Filter "SamAccountName -eq '$sam'" -EA SilentlyContinue) {
+        if (Get-ADUser -Filter "SamAccountName -eq '$(ConvertTo-FilterValue $sam)'" -EA SilentlyContinue) {
             throw "La cuenta '$sam' ya existe en AD"
         }
-        if (Get-ADUser -Filter "UserPrincipalName -eq '$upn'" -EA SilentlyContinue) {
+        if (Get-ADUser -Filter "UserPrincipalName -eq '$(ConvertTo-FilterValue $upn)'" -EA SilentlyContinue) {
             throw "El UPN '$upn' ya está en uso"
         }
 
@@ -513,6 +556,10 @@ Write-Host ""
 Write-Host "  💾 Exportando resultados..." -ForegroundColor White
 
 try {
+    # Export-Excel reutiliza el archivo si ya existe y dejaría hojas de una
+    # ejecución anterior mezcladas con las nuevas
+    if (Test-Path $ExcelSalida) { Remove-Item $ExcelSalida -Force -ErrorAction Stop }
+
     $exitosos = $Resultados | Where-Object { $_.Estado -in @("CREADO","SIMULADO") }
     $fallidos = $Resultados | Where-Object { $_.Estado -notIn @("CREADO","SIMULADO") }
 
@@ -564,3 +611,6 @@ if ($global:ModoSim) {
     Write-Log "FIN — MODO REAL. Total: $Script:Total | OK: $Script:OK | Errores: $Script:Fail" -L OK
 }
 Write-Host ""
+
+# Código de salida distinto de 0 si hubo errores (útil para tareas programadas)
+exit $(if ($Script:Fail -gt 0) { 1 } else { 0 })

@@ -26,10 +26,10 @@
     Si se activa, no se realizan cambios en AD (dry-run).
 
 .EXAMPLE
-    .\Actualizar-UsuariosAD.ps1 -ExcelEntrada ".\rh_cargos.xlsx" -ExcelSalida ".\resultados.xlsx"
+    & '.\ADUpdate#Emp.ps1' -ExcelEntrada ".\rh_cargos.xlsx" -ExcelSalida ".\resultados.xlsx"
 
 .EXAMPLE
-    .\Actualizar-UsuariosAD.ps1 -ExcelEntrada ".\rh_cargos.xlsx" -ExcelSalida ".\resultados.xlsx" -Simular
+    & '.\ADUpdate#Emp.ps1' -ExcelEntrada ".\rh_cargos.xlsx" -ExcelSalida ".\resultados.xlsx" -Simular
 #>
 
 [CmdletBinding()]
@@ -107,41 +107,68 @@ function Get-Val {
     return "$($Row[$Col])".Trim()
 }
 
+function ConvertTo-FilterValue {
+    # Escapa comillas simples para usar el valor dentro de -Filter "Attr -eq '...'"
+    # (p. ej. "O'Neill" rompía el filtro)
+    param([string]$Valor)
+    return $Valor -replace "'", "''"
+}
+
+function Get-ParentDN {
+    # DN del contenedor padre. Respeta comas escapadas en el CN ("Pérez\, Juan"),
+    # que un simple -split ',' cortaba en el lugar equivocado.
+    param([string]$DN)
+    return ($DN -replace '^(?:\\.|[^\\,])*,', '')
+}
+
+function Get-NombreNormalizado {
+    # Para comparar nombres: sin acentos, minúsculas y espacios colapsados
+    param([string]$Texto)
+    return ((Remove-Acentos $Texto).ToLowerInvariant() -replace '\s+', ' ').Trim()
+}
+
 function Find-ADUsuario {
-    # Busca un usuario en AD por DisplayName, con y sin acentos
-    param([string]$NombreCompleto)
+    # Busca un usuario en AD. Orden:
+    #   1. EmployeeNumber (si viene en el Excel y ya está asignado en AD).
+    #      El nombre del usuario encontrado debe coincidir con el del Excel;
+    #      si no, el número está asignado a otra persona y se marca error.
+    #   2. DisplayName y Name, con y sin acentos
+    # Si una búsqueda devuelve más de un usuario se lanza error en lugar de
+    # tomar el primero: con homónimos se modificaba a la persona equivocada.
+    param([string]$NombreCompleto, [string]$NumEmpleado)
 
-    # Intento 1: búsqueda directa por DisplayName
-    $resultado = Get-ADUser -Filter "DisplayName -eq '$NombreCompleto'" `
-                     -Properties DisplayName, Title, Department, DistinguishedName `
-                     -ErrorAction SilentlyContinue |
-                 Select-Object -First 1
-    if ($resultado) { return $resultado }
+    $props = 'DisplayName', 'Title', 'Department', 'DistinguishedName', 'EmployeeNumber'
 
-    # Intento 2: nombre sin acentos (por si AD tiene el nombre sin tildes)
-    $sinAcento = Remove-Acentos $NombreCompleto
-    if ($sinAcento -ne $NombreCompleto) {
-        $resultado = Get-ADUser -Filter "DisplayName -eq '$sinAcento'" `
-                         -Properties DisplayName, Title, Department, DistinguishedName `
-                         -ErrorAction SilentlyContinue |
-                     Select-Object -First 1
-        if ($resultado) { return $resultado }
+    if ($NumEmpleado) {
+        $porNumero = @(Get-ADUser -Filter "EmployeeNumber -eq '$(ConvertTo-FilterValue $NumEmpleado)'" `
+                           -Properties $props -ErrorAction SilentlyContinue)
+        if ($porNumero.Count -gt 1) {
+            throw "El # Empleado '$NumEmpleado' ya está duplicado en AD: $(($porNumero.SamAccountName) -join ', '). Corrígelo manualmente."
+        }
+        if ($porNumero.Count -eq 1) {
+            $u = $porNumero[0]
+            $esperado = Get-NombreNormalizado $NombreCompleto
+            if ($esperado -in @((Get-NombreNormalizado $u.DisplayName), (Get-NombreNormalizado $u.Name))) {
+                return $u
+            }
+            throw "El # Empleado '$NumEmpleado' ya pertenece a '$($u.DisplayName)' ($($u.SamAccountName)), no a '$NombreCompleto'."
+        }
     }
 
-    # Intento 3: buscar por Name (que en AD puede diferir del DisplayName)
-    $resultado = Get-ADUser -Filter "Name -eq '$NombreCompleto'" `
-                     -Properties DisplayName, Title, Department, DistinguishedName `
-                     -ErrorAction SilentlyContinue |
-                 Select-Object -First 1
-    if ($resultado) { return $resultado }
+    $sinAcento = Remove-Acentos $NombreCompleto
+    $filtros = [System.Collections.Generic.List[string]]::new()
+    foreach ($attr in 'DisplayName', 'Name') {
+        foreach ($nombre in @($NombreCompleto, $sinAcento) | Select-Object -Unique) {
+            $filtros.Add("$attr -eq '$(ConvertTo-FilterValue $nombre)'")
+        }
+    }
 
-    # Intento 4: Name sin acentos
-    if ($sinAcento -ne $NombreCompleto) {
-        $resultado = Get-ADUser -Filter "Name -eq '$sinAcento'" `
-                         -Properties DisplayName, Title, Department, DistinguishedName `
-                         -ErrorAction SilentlyContinue |
-                     Select-Object -First 1
-        if ($resultado) { return $resultado }
+    foreach ($f in $filtros) {
+        $encontrados = @(Get-ADUser -Filter $f -Properties $props -ErrorAction SilentlyContinue)
+        if ($encontrados.Count -gt 1) {
+            throw "Búsqueda ambigua ($f): $($encontrados.Count) usuarios — $(($encontrados.SamAccountName) -join ', '). Asigna el # Empleado a mano en AD a cada uno; en la siguiente ejecución se localizarán por número."
+        }
+        if ($encontrados.Count -eq 1) { return $encontrados[0] }
     }
 
     return $null
@@ -157,9 +184,12 @@ function Get-OuDestino {
     ) | Select-Object -Unique
 
     foreach ($v in $variantes) {
-        $ou = Get-ADOrganizationalUnit -Filter "Name -eq '$v'" `
-                  -SearchBase $BaseDN -ErrorAction SilentlyContinue |
-              Select-Object -First 1
+        $ous = @(Get-ADOrganizationalUnit -Filter "Name -eq '$(ConvertTo-FilterValue $v)'" `
+                     -SearchBase $BaseDN -ErrorAction SilentlyContinue)
+        if ($ous.Count -gt 1) {
+            throw "Hay $($ous.Count) OUs llamadas '$v': $(($ous.DistinguishedName) -join ' ; '). Resuélvelo manualmente."
+        }
+        $ou = $ous | Select-Object -First 1
         if ($ou) {
             Write-Log "   🗂️  OU encontrada: $($ou.DistinguishedName)" -L INFO
             return $ou.DistinguishedName
@@ -364,6 +394,18 @@ if ($Registros.Count -eq 0) {
     exit 1
 }
 
+# Números de empleado repetidos dentro del propio Excel: esas filas no se
+# procesan, para no asignar el mismo número a dos personas.
+$NumsRepetidos = @{}
+$Registros | Where-Object { $_.NumEmpleado } | Group-Object NumEmpleado |
+    Where-Object { $_.Count -gt 1 } | ForEach-Object {
+        $NumsRepetidos[$_.Name] = ($_.Group._Fila) -join ', '
+    }
+if ($NumsRepetidos.Count -gt 0) {
+    Write-Host "  ⚠️  # Empleado repetidos en el Excel: $($NumsRepetidos.Count) (esas filas se marcarán como error)" -ForegroundColor Yellow
+    Write-Log "# Empleado repetidos en el Excel: $(($NumsRepetidos.GetEnumerator() | ForEach-Object { "$($_.Key) (filas $($_.Value))" }) -join '; ')" -L WARN
+}
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  PROCESO PRINCIPAL — ACTUALIZACIÓN
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -389,6 +431,9 @@ foreach ($R in $Registros) {
         if ([string]::IsNullOrWhiteSpace($R.$campo)) {
             $errVal += "Campo vacío: $campo"
         }
+    }
+    if ($R.NumEmpleado -and $NumsRepetidos.ContainsKey($R.NumEmpleado)) {
+        $errVal += "# Empleado '$($R.NumEmpleado)' repetido en el Excel (filas $($NumsRepetidos[$R.NumEmpleado]))"
     }
     if ($errVal.Count -gt 0) {
         $msgErr = $errVal -join " | "
@@ -416,7 +461,7 @@ foreach ($R in $Registros) {
 
     try {
         # ── 1. Buscar usuario en AD ──────────────────────────────────────────
-        $adUser = Find-ADUsuario -NombreCompleto $R.Nombre
+        $adUser = Find-ADUsuario -NombreCompleto $R.Nombre -NumEmpleado $R.NumEmpleado
 
         if ($null -eq $adUser) {
             throw "Usuario no encontrado en AD con DisplayName/Name '$($R.Nombre)' (con y sin acentos)"
@@ -425,21 +470,29 @@ foreach ($R in $Registros) {
         Write-Host "     🔍 Encontrado: $($adUser.SamAccountName) | DN: $($adUser.DistinguishedName)" -ForegroundColor White
         Write-Log "   Encontrado: $($adUser.SamAccountName) | DN actual: $($adUser.DistinguishedName)" -L INFO
 
-        $ouActualDN    = ($adUser.DistinguishedName -split ',', 2)[1]
-        $cargoActual   = $adUser.Title
+        $ouActualDN      = Get-ParentDN $adUser.DistinguishedName
+        # "$null" → "" para comparar texto con texto
+        $cargoActual     = "$($adUser.Title)"
+        $empNumberActual = "$($adUser.EmployeeNumber)"
 
         # ── 2. Resolver OU destino ───────────────────────────────────────────
         $ouNuevaDN = Get-OuDestino -NombreOU $R.UnidadAdmin -BaseDN $DomainDN
 
         # ── 3. Detectar si hay cambios reales ────────────────────────────────
-        $cambiaOU    = ($ouActualDN -ne $ouNuevaDN)
-        $cambiaCargo = ($cargoActual -ne $R.Cargo)
-		$empNumberActual = $adUser.EmployeeNumber
-		$cambiaEmpNum    = ($empNumberActual -ne $R.NumEmpleado)
+        $cambiaOU     = ($ouActualDN -ne $ouNuevaDN)
+        $cambiaCargo  = ($cargoActual -ne $R.Cargo)
+        # Si el Excel no trae # Empleado, no se toca (no se borra el que ya tenga AD)
+        $cambiaEmpNum = ($R.NumEmpleado -and $empNumberActual -ne $R.NumEmpleado)
+
+        # Nunca sobrescribir un número ya asignado: si el usuario (encontrado
+        # por nombre) ya tiene otro número, es otra persona o un dato de RH a revisar.
+        if ($cambiaEmpNum -and $empNumberActual) {
+            throw "'$($adUser.SamAccountName)' ya tiene # Empleado '$empNumberActual' en AD y el Excel indica '$($R.NumEmpleado)'. Revísalo; no se sobrescribe."
+        }
 
         if (-not $cambiaOU -and -not $cambiaCargo -and -not $cambiaEmpNum) {
-            Write-Host "     ⏭️  Sin cambios necesarios (cargo y OU ya están actualizados)" -ForegroundColor DarkGray
-            Write-Log "SIN CAMBIOS | $($adUser.SamAccountName) | Cargo y OU ya correctos" -L INFO
+            Write-Host "     ⏭️  Sin cambios necesarios (cargo, OU y # empleado ya están actualizados)" -ForegroundColor DarkGray
+            Write-Log "SIN CAMBIOS | $($adUser.SamAccountName) | Cargo, OU y # empleado ya correctos" -L INFO
             $Script:Omit++
             $Resultados += [PSCustomObject]@{
                 Fila          = $R._Fila
@@ -468,20 +521,29 @@ foreach ($R in $Registros) {
                 Write-Host "     🔵 [SIM] Mover: '$ouActualDN' → '$ouNuevaDN'" -ForegroundColor Cyan
                 Write-Log "SIM | Mover: '$ouActualDN' → '$ouNuevaDN'" -L SIM
             }
+            if ($cambiaEmpNum) {
+                Write-Host "     🔵 [SIM] EmployeeNumber: '$empNumberActual' → '$($R.NumEmpleado)'" -ForegroundColor Cyan
+                Write-Log "SIM | EmployeeNumber: '$empNumberActual' → '$($R.NumEmpleado)'" -L SIM
+            }
             $estado = "SIMULADO"
-			
-			if ($cambiaEmpNum) {
-			Write-Host "     🔵 [SIM] EmployeeNumber: '$empNumberActual' → '$($R.NumEmpleado)'" -ForegroundColor Cyan
-			Write-Log "SIM | EmployeeNumber: '$empNumberActual' → '$($R.NumEmpleado)'" -L SIM
-			}
-			$estado = "SIMULADO"
 
         } else {
-            # Actualizar cargo (Title)
-            if ($cambiaCargo) {
-                Set-ADUser -Identity $adUser.SamAccountName -Title $R.Cargo -ErrorAction Stop
-                Write-Host "     ✅ Cargo actualizado: '$cargoActual' → '$($R.Cargo)'" -ForegroundColor Green
-                Write-Log "Cargo actualizado: '$cargoActual' → '$($R.Cargo)' | $($adUser.SamAccountName)" -L OK
+            # Title y EmployeeNumber en una sola llamada; se hace antes del Move
+            # porque mover cambia el DN (la identidad por SamAccountName no cambia)
+            $setParams = @{}
+            if ($cambiaCargo)  { $setParams["Title"]          = $R.Cargo }
+            if ($cambiaEmpNum) { $setParams["EmployeeNumber"] = $R.NumEmpleado }
+
+            if ($setParams.Count -gt 0) {
+                Set-ADUser -Identity $adUser.SamAccountName @setParams -ErrorAction Stop
+                if ($cambiaCargo) {
+                    Write-Host "     ✅ Cargo actualizado: '$cargoActual' → '$($R.Cargo)'" -ForegroundColor Green
+                    Write-Log "Cargo actualizado: '$cargoActual' → '$($R.Cargo)' | $($adUser.SamAccountName)" -L OK
+                }
+                if ($cambiaEmpNum) {
+                    Write-Host "     ✅ EmployeeNumber actualizado: '$empNumberActual' → '$($R.NumEmpleado)'" -ForegroundColor Green
+                    Write-Log "EmployeeNumber actualizado: '$empNumberActual' → '$($R.NumEmpleado)' | $($adUser.SamAccountName)" -L OK
+                }
             }
 
             # Mover a nueva OU
@@ -490,12 +552,6 @@ foreach ($R in $Registros) {
                 Write-Host "     ✅ Movido a OU: $ouNuevaDN" -ForegroundColor Green
                 Write-Log "Movido: '$ouActualDN' → '$ouNuevaDN' | $($adUser.SamAccountName)" -L OK
             }
-			
-			if ($cambiaEmpNum) {
-			Set-ADUser -Identity $adUser.SamAccountName -EmployeeNumber $R.NumEmpleado -ErrorAction Stop
-			Write-Host "     ✅ EmployeeNumber actualizado: '$empNumberActual' → '$($R.NumEmpleado)'" -ForegroundColor Green
-			Write-Log "EmployeeNumber actualizado: '$empNumberActual' → '$($R.NumEmpleado)' | $($adUser.SamAccountName)" -L OK
-			}
 
             $estado = "ACTUALIZADO"
         }
@@ -548,6 +604,10 @@ Write-Host ""
 Write-Host "  💾 Exportando resultados..." -ForegroundColor White
 
 try {
+    # Export-Excel reutiliza el archivo si ya existe y dejaría hojas de una
+    # ejecución anterior mezcladas con las nuevas
+    if (Test-Path $ExcelSalida) { Remove-Item $ExcelSalida -Force -ErrorAction Stop }
+
     $actualizados = $Resultados | Where-Object { $_.Estado -in @("ACTUALIZADO","SIMULADO") }
     $sinCambios   = $Resultados | Where-Object { $_.Estado -eq "SIN_CAMBIOS" }
     $fallidos     = $Resultados | Where-Object { $_.Estado -notin @("ACTUALIZADO","SIMULADO","SIN_CAMBIOS") }
@@ -607,3 +667,6 @@ if ($global:ModoSim) {
     Write-Log "FIN — Total: $Script:Total | OK: $Script:OK | Sin cambios: $Script:Omit | Errores: $Script:Fail" -L OK
 }
 Write-Host ""
+
+# Código de salida distinto de 0 si hubo errores (útil para tareas programadas)
+exit $(if ($Script:Fail -gt 0) { 1 } else { 0 })
